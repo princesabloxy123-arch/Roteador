@@ -1,0 +1,6 @@
+{
+  "name": "Nuvem IPv4 & eSIM — Plataforma de Gateway e Provedores",
+  "description": "Plataforma de arquitetura, comparação de nuvens IPv4 (sem Oracle Cloud), gestão de pacotes de banda, eSIM e geração de configurações WireGuard, Proxy HTTP e Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
