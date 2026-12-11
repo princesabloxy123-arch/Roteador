@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: nuvem-ipv4-relay
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: NODE_ENV=production npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ADMIN_PASSCODE
+        sync: false

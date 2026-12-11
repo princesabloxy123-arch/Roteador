@@ -1146,7 +1146,15 @@ async function startServer(): Promise<void> {
   });
 
   // --- Vite Middleware (Dev) ou Estático (Prod) ---
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const isProdHosting =
+    process.env.NODE_ENV === 'production' ||
+    (fs.existsSync(distDir) &&
+      Boolean(
+        process.env.RENDER || process.env.RAILWAY_ENVIRONMENT || process.env.FLY_APP_NAME
+      ));
+
+  if (!isProdHosting) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1154,7 +1162,6 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
