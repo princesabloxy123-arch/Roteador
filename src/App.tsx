@@ -61,6 +61,54 @@ function formatQuotaLabel(quotaMb: number): string {
   return `${quotaMb} MB (${gb.toFixed(2)} GB)`;
 }
 
+const RELAY_STORAGE_KEY = 'nuvem_relay_origin';
+
+function normalizeRelayOrigin(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function getInitialRelayBase(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = normalizeRelayOrigin(params.get('relay') || '');
+    if (fromQuery) {
+      window.localStorage.setItem(RELAY_STORAGE_KEY, fromQuery);
+      return fromQuery;
+    }
+    const fromStorage = normalizeRelayOrigin(window.localStorage.getItem(RELAY_STORAGE_KEY) || '');
+    if (fromStorage) return fromStorage;
+  } catch {
+    // Ignore storage/URL restrictions
+  }
+  const envUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? String(import.meta.env.VITE_API_URL || '')
+      : '';
+  return normalizeRelayOrigin(envUrl);
+}
+
+function buildApiUrl(relayBase: string, path: string): string {
+  return relayBase ? `${relayBase}${path}` : path;
+}
+
+function buildWsUrl(relayBase: string, pathAndQuery: string): string {
+  if (relayBase) {
+    const wsOrigin = relayBase.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    return `${wsOrigin}${pathAndQuery}`;
+  }
+  const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProto}//${window.location.host}${pathAndQuery}`;
+}
+
 function BrandTowerLogo({ sizeClass = 'w-10 h-10' }: { sizeClass?: string }) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -113,7 +161,8 @@ function ClientSetupPortal({ clientToken }: { clientToken: string }) {
   const [setupMode, setSetupMode] = useState<'local' | 'roteador'>('local');
   const [lanHostIp, setLanHostIp] = useState('192.168.8.1');
 
-  const origin = window.location.origin;
+  const relayBase = getInitialRelayBase();
+  const origin = relayBase || window.location.origin;
   const isRouterMode = setupMode === 'roteador';
   const scriptUrl = `${origin}/api/setup/${encodeURIComponent(clientToken)}/cliente.mjs${isRouterMode ? '?modo=roteador' : ''}`;
   const cleanLanIp = lanHostIp.trim().replace(/[^a-zA-Z0-9.-]/g, '') || '192.168.8.1';
@@ -124,9 +173,14 @@ function ClientSetupPortal({ clientToken }: { clientToken: string }) {
 
   const fetchInfo = useCallback(async () => {
     try {
-      const resp = await fetch(`/api/setup/${encodeURIComponent(clientToken)}/info`);
-      if (!resp.ok) {
-        setError('Este link de setup foi revogado ou não existe.');
+      const resp = await fetch(buildApiUrl(relayBase, `/api/setup/${encodeURIComponent(clientToken)}/info`));
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok || !contentType.includes('application/json')) {
+        setError(
+          contentType.includes('text/html')
+            ? 'Este endereço hospeda apenas a interface visual. Abra o link de setup gerado no servidor Node.js/Relay ativo.'
+            : 'Este link de setup foi revogado ou não existe.'
+        );
         setInfo(null);
       } else {
         const data = (await resp.json()) as PublicClientSetupInfo;
@@ -138,7 +192,7 @@ function ClientSetupPortal({ clientToken }: { clientToken: string }) {
     } finally {
       setLoading(false);
     }
-  }, [clientToken]);
+  }, [clientToken, relayBase]);
 
   useEffect(() => {
     fetchInfo();
@@ -351,6 +405,10 @@ function ClientSetupPortal({ clientToken }: { clientToken: string }) {
 }
 
 function AdminControlPlatform() {
+  const [relayBase, setRelayBase] = useState<string>(() => getInitialRelayBase());
+  const [relayUrlInput, setRelayUrlInput] = useState<string>(() => getInitialRelayBase());
+  const [connectingRelay, setConnectingRelay] = useState(false);
+  const [relayConnectMsg, setRelayConnectMsg] = useState('');
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [backendUnavailable, setBackendUnavailable] = useState(false);
   const [bearerToken, setBearerToken] = useState<string | null>(null);
@@ -392,45 +450,52 @@ function AdminControlPlatform() {
   }>({ checking: false, message: '', ok: null });
   const [showFloatingPromo, setShowFloatingPromo] = useState(true);
 
-  const fetchAuthStatus = useCallback(async (token: string | null) => {
-    try {
-      const resp = await fetch('/api/auth/status', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      const contentType = resp.headers.get('content-type') || '';
-      if (!resp.ok || !contentType.includes('application/json')) {
+  const fetchAuthStatus = useCallback(
+    async (token: string | null, overrideBase?: string) => {
+      const targetBase = overrideBase !== undefined ? overrideBase : relayBase;
+      try {
+        const resp = await fetch(buildApiUrl(targetBase, '/api/auth/status'), {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        const contentType = resp.headers.get('content-type') || '';
+        if (!resp.ok || !contentType.includes('application/json')) {
+          setBackendUnavailable(true);
+          return;
+        }
+        const data = (await resp.json()) as AuthStatusResponse;
+        setBackendUnavailable(false);
+        setAuthStatus(data);
+        if (!data.authenticated && token) {
+          setBearerToken(null);
+        }
+      } catch {
         setBackendUnavailable(true);
-        return;
       }
-      const data = (await resp.json()) as AuthStatusResponse;
-      setBackendUnavailable(false);
-      setAuthStatus(data);
-      if (!data.authenticated && token) {
-        setBearerToken(null);
-      }
-    } catch {
-      setBackendUnavailable(true);
-    }
-  }, []);
+    },
+    [relayBase]
+  );
 
-  const fetchDashboard = useCallback(async (token: string) => {
-    try {
-      const resp = await fetch('/api/admin/state', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (resp.status === 401) {
-        setBearerToken(null);
-        return;
+  const fetchDashboard = useCallback(
+    async (token: string) => {
+      try {
+        const resp = await fetch(buildApiUrl(relayBase, '/api/admin/state'), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (resp.status === 401) {
+          setBearerToken(null);
+          return;
+        }
+        if (resp.ok) {
+          const data = (await resp.json()) as AdminDashboardState;
+          setDashboard(data);
+          setHostNameInput((prev) => prev || data.hostNode.name);
+        }
+      } catch {
+        // Ignore transient poll errors
       }
-      if (resp.ok) {
-        const data = (await resp.json()) as AdminDashboardState;
-        setDashboard(data);
-        setHostNameInput((prev) => prev || data.hostNode.name);
-      }
-    } catch {
-      // Ignore transient poll errors
-    }
-  }, []);
+    },
+    [relayBase]
+  );
 
   useEffect(() => {
     fetchAuthStatus(bearerToken);
@@ -454,13 +519,69 @@ function AdminControlPlatform() {
       .catch(() => setQrImageUrl(''));
   }, [selectedQrClient, dashboard]);
 
+  const handleConnectRelayServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeRelayOrigin(relayUrlInput);
+    if (!normalized) {
+      setRelayConnectMsg('Informe uma URL válida (ex.: https://meu-relay.onrender.com).');
+      return;
+    }
+    setConnectingRelay(true);
+    setRelayConnectMsg('');
+    try {
+      const resp = await fetch(`${normalized}/api/health`);
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok || !contentType.includes('application/json')) {
+        setRelayConnectMsg('Esse endereço não respondeu como servidor Nuvem IPv4 Relay.');
+        return;
+      }
+      const health = (await resp.json()) as { ok?: boolean; service?: string };
+      if (!health.ok || health.service !== 'nuvem-ipv4-relay') {
+        setRelayConnectMsg('Serviço não reconhecido nesse endereço.');
+        return;
+      }
+      try {
+        window.localStorage.setItem(RELAY_STORAGE_KEY, normalized);
+      } catch {
+        // Ignore storage error
+      }
+      setRelayBase(normalized);
+      setRelayUrlInput(normalized);
+      setBearerToken(null);
+      setRelayConnectMsg('');
+      await fetchAuthStatus(null, normalized);
+    } catch {
+      setRelayConnectMsg(
+        'Não foi possível conectar nesse servidor. Verifique se ele está ligado e com HTTPS.'
+      );
+    } finally {
+      setConnectingRelay(false);
+    }
+  };
+
+  const handleClearRelayServer = async () => {
+    try {
+      window.localStorage.removeItem(RELAY_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    setRelayBase('');
+    setRelayUrlInput('');
+    setBearerToken(null);
+    setDashboard(null);
+    await fetchAuthStatus(null, '');
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!authStatus) return;
     setAuthSubmitting(true);
     setAuthError('');
     try {
-      const endpoint = authStatus.configured ? '/api/auth/login' : '/api/auth/setup';
+      const endpoint = buildApiUrl(
+        relayBase,
+        authStatus.configured ? '/api/auth/login' : '/api/auth/setup'
+      );
       const resp = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -482,7 +603,7 @@ function AdminControlPlatform() {
 
   const handleLogout = async () => {
     if (bearerToken) {
-      await fetch('/api/auth/logout', {
+      await fetch(buildApiUrl(relayBase, '/api/auth/logout'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${bearerToken}` },
       }).catch(() => {});
@@ -499,7 +620,7 @@ function AdminControlPlatform() {
     setChangingPassword(true);
     setChangePasswordMsg(null);
     try {
-      const resp = await fetch('/api/auth/change-password', {
+      const resp = await fetch(buildApiUrl(relayBase, '/api/auth/change-password'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -565,7 +686,7 @@ function AdminControlPlatform() {
   const handleCreateClient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bearerToken || !newClientLabel.trim()) return;
-    const resp = await fetch('/api/admin/clients', {
+    const resp = await fetch(buildApiUrl(relayBase, '/api/admin/clients'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -606,7 +727,7 @@ function AdminControlPlatform() {
     );
     setSavingQuota(true);
     try {
-      await fetch(`/api/admin/clients/${clientId}`, {
+      await fetch(buildApiUrl(relayBase, `/api/admin/clients/${clientId}`), {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -625,7 +746,7 @@ function AdminControlPlatform() {
     if (!bearerToken) return;
     setClearingTerminal(target);
     try {
-      await fetch('/api/admin/terminal/clear', {
+      await fetch(buildApiUrl(relayBase, '/api/admin/terminal/clear'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -642,7 +763,7 @@ function AdminControlPlatform() {
   const handleToggleClientStatus = async (client: ClientDeviceState) => {
     if (!bearerToken) return;
     const nextStatus = client.status === 'liberado' ? 'bloqueado' : 'liberado';
-    await fetch(`/api/admin/clients/${client.id}`, {
+    await fetch(buildApiUrl(relayBase, `/api/admin/clients/${client.id}`), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -655,7 +776,7 @@ function AdminControlPlatform() {
 
   const handleResetClientUsage = async (clientId: string) => {
     if (!bearerToken) return;
-    await fetch(`/api/admin/clients/${clientId}`, {
+    await fetch(buildApiUrl(relayBase, `/api/admin/clients/${clientId}`), {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -668,7 +789,7 @@ function AdminControlPlatform() {
 
   const handleDeleteClient = async (clientId: string) => {
     if (!bearerToken) return;
-    await fetch(`/api/admin/clients/${clientId}`, {
+    await fetch(buildApiUrl(relayBase, `/api/admin/clients/${clientId}`), {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${bearerToken}` },
     });
@@ -679,7 +800,7 @@ function AdminControlPlatform() {
 
   const handleRotateHostToken = async () => {
     if (!bearerToken) return;
-    await fetch('/api/admin/host/rotate', {
+    await fetch(buildApiUrl(relayBase, '/api/admin/host/rotate'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -693,7 +814,7 @@ function AdminControlPlatform() {
 
   const handleDisconnectHost = async () => {
     if (!bearerToken) return;
-    await fetch('/api/admin/host/disconnect', {
+    await fetch(buildApiUrl(relayBase, '/api/admin/host/disconnect'), {
       method: 'POST',
       headers: { Authorization: `Bearer ${bearerToken}` },
     });
@@ -705,7 +826,7 @@ function AdminControlPlatform() {
     if (!bearerToken) return;
     setTestingHost(true);
     try {
-      const resp = await fetch('/api/admin/host/test', {
+      const resp = await fetch(buildApiUrl(relayBase, '/api/admin/host/test'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${bearerToken}` },
       });
@@ -747,7 +868,7 @@ function AdminControlPlatform() {
     });
     const started = performance.now();
     try {
-      const resp = await fetch('/api/auth/status', {
+      const resp = await fetch(buildApiUrl(relayBase, '/api/auth/status'), {
         headers: bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {},
       });
       if (!resp.ok) {
@@ -759,9 +880,8 @@ function AdminControlPlatform() {
         return;
       }
 
-      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsProbeOk = await new Promise<boolean>((resolve) => {
-        const ws = new WebSocket(`${wsProto}//${window.location.host}/ws-relay?role=probe`);
+        const ws = new WebSocket(buildWsUrl(relayBase, '/ws-relay?role=probe'));
         const timer = setTimeout(() => {
           try {
             ws.close();
@@ -947,20 +1067,50 @@ function AdminControlPlatform() {
                   </form>
 
                   {authError && <p className="text-xs font-medium text-red-300">{authError}</p>}
+
+                  {relayBase && !backendUnavailable && (
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-sky-200/80 pt-1">
+                      <span className="truncate font-mono">Relay: {relayBase}</span>
+                      <button
+                        type="button"
+                        onClick={handleClearRelayServer}
+                        className="text-sky-300 hover:text-white underline shrink-0"
+                      >
+                        Trocar
+                      </button>
+                    </div>
+                  )}
+
                   {backendUnavailable && (
-                    <div className="p-3 bg-amber-950/60 border border-amber-700/70 rounded-lg text-xs text-amber-100 space-y-1">
+                    <div className="p-3.5 bg-[#081730] border border-amber-600/70 rounded-lg text-xs text-amber-100 space-y-2.5">
                       <div className="font-semibold text-white">
-                        Servidor Node.js / WebSocket não detectado aqui
+                        Conectar Vercel ao Servidor Relay
                       </div>
-                      <p>
-                        Esta interface precisa do servidor{' '}
-                        <span className="font-mono text-white">server.ts</span> ativo para
-                        autenticar e manter o túnel <span className="font-mono text-white">/ws-relay</span>.
-                        Para hospedar fora do preview, use{' '}
-                        <strong className="text-white">Render</strong>,{' '}
-                        <strong className="text-white">Railway</strong>, VPS ou publique direto pelo
-                        botão <strong className="text-white">Publish</strong>.
+                      <p className="text-sky-100/85 leading-relaxed">
+                        A Vercel hospeda esta tela visual, e o servidor Node.js/WebSocket roda no
+                        Render, Railway ou VPS. Cole abaixo a URL do seu servidor para desbloquear
+                        direto daqui:
                       </p>
+                      <form onSubmit={handleConnectRelayServer} className="space-y-2">
+                        <input
+                          type="url"
+                          required
+                          value={relayUrlInput}
+                          onChange={(e) => setRelayUrlInput(e.target.value)}
+                          placeholder="https://seu-relay.onrender.com"
+                          className="w-full px-3 py-2 text-xs font-mono bg-[#050f20] border border-sky-700/70 text-white placeholder:text-sky-200/40 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-400"
+                        />
+                        <button
+                          type="submit"
+                          disabled={connectingRelay}
+                          className="w-full px-3 py-2 text-xs font-semibold text-white bg-emerald-600 rounded-md hover:bg-emerald-500 disabled:opacity-50 transition-colors"
+                        >
+                          {connectingRelay ? 'Verificando servidor...' : 'Conectar Servidor Relay'}
+                        </button>
+                      </form>
+                      {relayConnectMsg && (
+                        <p className="text-[11px] font-medium text-red-300">{relayConnectMsg}</p>
+                      )}
                     </div>
                   )}
                 </div>
